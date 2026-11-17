@@ -46,7 +46,7 @@ import type {
   UserIdentityTokenProvider,
 } from "./types";
 
-export const SDK_VERSION = "0.2.1";
+export const SDK_VERSION = "0.2.2";
 export const DEFAULT_API_BASE_URL = "https://api.sequenzy.com";
 export const MAX_QUEUED_EVENTS = 100;
 /** Server limit for an external ID (the contact's `externalId`). */
@@ -380,8 +380,6 @@ export class SequenzyClient {
     this.uuid = dependencies.uuid ?? randomUuid;
   }
 
-  // region Serialization and persistence
-
   private run<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.chain.then(async () => {
       await this.load();
@@ -454,10 +452,6 @@ export class SequenzyClient {
     }
     return this.state.anonymousId;
   }
-
-  // endregion
-
-  // region Identity
 
   getAnonymousId(): Promise<string> {
     return this.run(() => this.ensureAnonymousId());
@@ -684,10 +678,6 @@ export class SequenzyClient {
       }
     });
   }
-
-  // endregion
-
-  // region Events
 
   /** Queues a custom event; it is sent once the user is identified. */
   track(name: string, properties: EventProperties = {}): Promise<void> {
@@ -1017,10 +1007,6 @@ export class SequenzyClient {
       });
     }, this.backoffMs);
   }
-
-  // endregion
-
-  // region Push
 
   /** Registers the device's native APNs or FCM token. */
   setPushToken(token: string): Promise<void> {
@@ -1459,8 +1445,6 @@ export class SequenzyClient {
     }
   }
 
-  // endregion
-
   private persistLiveActivityTokens(): Promise<void> {
     return this.save(
       "liveActivityTokens",
@@ -1611,10 +1595,6 @@ export class SequenzyClient {
     }
   }
 
-  // endregion
-
-  // region In-app
-
   /**
    * Open messages or cards for the identified contact, in server order.
    * `formats` lists the message formats the caller renders; without it the
@@ -1723,8 +1703,6 @@ export class SequenzyClient {
       return items;
     });
   }
-
-  // region Geofences
 
   /** The nearest active geofences around a position, rounded to two
    * decimals here whatever the caller passes. */
@@ -1846,8 +1824,6 @@ export class SequenzyClient {
     });
   }
 
-  // endregion
-
   /**
    * Reports `displayed`, `clicked`, `dismissed` or `read` for a feed item.
    * `buttonId` names the control clicked in a custom HTML message. A push
@@ -1885,10 +1861,6 @@ export class SequenzyClient {
       return ok;
     });
   }
-
-  // endregion
-
-  // region Identity tokens and HTTP
 
   private async withIdentity(
     operation: (
@@ -2012,8 +1984,6 @@ export class SequenzyClient {
     if (LOG_ORDER[level] <= LOG_ORDER[this.logLevel])
       this.logImpl(level, message);
   }
-
-  // endregion
 }
 
 function parseLiveActivityTokens(raw: string | null): LiveActivityToken[] {

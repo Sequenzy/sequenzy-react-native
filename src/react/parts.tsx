@@ -29,8 +29,6 @@ import {
 } from "./design";
 import { withAlpha } from "./styles";
 
-// region Safe area
-
 export interface Insets {
   top: number;
   bottom: number;
@@ -70,8 +68,6 @@ export function useInsets(override?: Partial<Insets>): Insets {
     bottom: override?.bottom ?? measured.bottom,
   };
 }
-
-// endregion
 
 export function useReduceMotion(): boolean {
   const [reduce, setReduce] = useState(false);
