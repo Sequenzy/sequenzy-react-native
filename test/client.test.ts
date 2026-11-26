@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, mock } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -30,7 +30,9 @@ import { pushPermissionFromExpo } from "../src/push-permission";
 import type { PushPermissionStatus, SequenzyConfig } from "../src/types";
 import { createMemoryStorage } from "../src/storage";
 
-const fixtures = join(import.meta.dir, "../../contract/fixtures");
+const fixtures = existsSync(join(import.meta.dir, "../../contract/fixtures"))
+  ? join(import.meta.dir, "../../contract/fixtures")
+  : join(import.meta.dir, "../contract/fixtures");
 const fixture = (name: string) => readFileSync(join(fixtures, name), "utf8");
 const contract = JSON.parse(fixture("requests.json")) as {
   config: {
@@ -335,6 +337,27 @@ describe("SequenzyClient contract", () => {
     expectContract(harness.requests.at(-1), "reportPlacementDisplayed");
   });
 
+  it("drops invalid placement keys locally so one bad key does not poison the batch", async () => {
+    harness.respondTo(
+      "/api/v1/in-app/feed/placements",
+      200,
+      JSON.parse(fixture("placements-response.json"))
+    );
+    const client = harness.make();
+    await client.identify(email, identityToken);
+    const placements = await client.fetchPlacements([
+      "HomeHero",
+      "home_hero",
+      "bad key!",
+    ]);
+    expect(
+      harness.to("/api/v1/in-app/feed/placements").at(-1)!.body["placements"]
+    ).toEqual(["home_hero"]);
+    expect(placements["home_hero"]?.id).toBe("iam_placement");
+    expect(await client.fetchPlacements(["HomeHero", "bad key!"])).toEqual({});
+    expect(harness.to("/api/v1/in-app/feed/placements")).toHaveLength(1);
+  });
+
   it("fetches custom HTML only when asked and reports button ids", async () => {
     harness.respondTo(
       "/api/v1/in-app/feed",
@@ -603,6 +626,72 @@ describe("SequenzyClient input guards", () => {
     harness.advance(PROVIDER_RETRY_MS + 1);
     await client.flush();
     expect(calls).toBe(2);
+  });
+
+  it("retries the provider after a transient failure following a 403 rejection", async () => {
+    const harness = createHarness();
+    let calls = 0;
+    harness.respond((request) =>
+      request.url.endsWith("/api/v1/app-events") &&
+      request.body["identityToken"] !== "seq_wid_recovered"
+        ? {
+            status: 403,
+            body: { success: false, code: "invalid_web_tracking_identity" },
+          }
+        : null
+    );
+    const client = harness.make(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("backend down");
+      return "seq_wid_recovered";
+    });
+    await client.identify(email, "seq_wid_expired");
+    await client.track("a");
+    expect(calls).toBe(1);
+    expect(await client.queuedEventCount()).toBe(1);
+
+    // Still in the 1-minute cooldown: do not hammer the provider.
+    await client.flush();
+    expect(calls).toBe(1);
+
+    // Once cooldown elapses, the provider recovers and flushes queued events.
+    harness.advance(PROVIDER_RETRY_MS + 1);
+    await client.flush();
+    expect(calls).toBe(2);
+    expect(await client.queuedEventCount()).toBe(0);
+    expect(harness.to("/api/v1/app-events").at(-1)!.body["identityToken"]).toBe(
+      "seq_wid_recovered"
+    );
+  });
+
+  it("allows attaching token providers after construction and unblocks rejected state", async () => {
+    const harness = createHarness();
+    harness.respondTo(
+      "/api/v1/app-events",
+      403,
+      { code: "invalid_web_tracking_identity" },
+      1
+    );
+    const client = harness.make();
+    await client.identify(email, "seq_wid_expired");
+    await client.track("blocked_event");
+    expect(await client.queuedEventCount()).toBe(1);
+
+    client.setIdentityTokenProvider(async () => "seq_wid_attached");
+    await client.flush();
+    expect(await client.queuedEventCount()).toBe(0);
+    expect(harness.to("/api/v1/app-events").at(-1)!.body["identityToken"]).toBe(
+      "seq_wid_attached"
+    );
+
+    client.setUserIdentityTokenProvider(
+      async ({ externalId }) => `seq_wid_${externalId}`
+    );
+    await client.identifyUser("user_42");
+    await client.track("after_user_provider");
+    expect(harness.to("/api/v1/app-events").at(-1)!.body["identityToken"]).toBe(
+      "seq_wid_user_42"
+    );
   });
 
   it("refuses FCM tokens on iOS", async () => {

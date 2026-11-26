@@ -63,11 +63,14 @@ interface Dependencies {
 }
 
 /** Tokens that expire sooner are replaced through the identity token
- * provider, since native code may report while JavaScript is not running. */
+ * provider, since native code may report while JavaScript is not running.
+ * Capped at 25% of the token's own lifetime when `issuedAt` is present so
+ * default 24-hour tokens do not refresh on every foreground. */
 export const REFRESH_TOKEN_WITHIN_MS = 3 * 24 * 60 * 60 * 1000;
 
-/** When a `seq_wid_` identity token expires (ms), or null when unreadable. */
-export function identityTokenExpiry(token: string): number | null {
+function readTokenTimestamps(
+  token: string
+): { issuedAt: number | null; expiresAt: number } | null {
   if (!token.startsWith("seq_wid_")) return null;
   const parts = token.slice(8).split(".");
   if (parts.length !== 2 || !parts[0]) return null;
@@ -75,12 +78,36 @@ export function identityTokenExpiry(token: string): number | null {
     const base64 = parts[0].replace(/-/g, "+").replace(/_/g, "/");
     const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
     const claims = JSON.parse(globalThis.atob(padded)) as {
+      issuedAt?: unknown;
       expiresAt?: unknown;
     };
-    return typeof claims.expiresAt === "number" ? claims.expiresAt : null;
+    if (typeof claims.expiresAt !== "number") return null;
+    return {
+      issuedAt: typeof claims.issuedAt === "number" ? claims.issuedAt : null,
+      expiresAt: claims.expiresAt,
+    };
   } catch {
     return null;
   }
+}
+
+/** When a `seq_wid_` identity token expires (ms), or null when unreadable. */
+export function identityTokenExpiry(token: string): number | null {
+  return readTokenTimestamps(token)?.expiresAt ?? null;
+}
+
+function tokenExpiresSoon(token: string, nowMs: number): boolean {
+  const timestamps = readTokenTimestamps(token);
+  if (!timestamps) return false;
+  const ttl =
+    timestamps.issuedAt !== null && timestamps.expiresAt > timestamps.issuedAt
+      ? timestamps.expiresAt - timestamps.issuedAt
+      : null;
+  const windowMs =
+    ttl !== null
+      ? Math.min(REFRESH_TOKEN_WITHIN_MS, Math.floor(ttl * 0.25))
+      : REFRESH_TOKEN_WITHIN_MS;
+  return timestamps.expiresAt < nowMs + windowMs;
 }
 
 function authorization(value: unknown): GeofenceAuthorization {
@@ -112,15 +139,13 @@ export function createSequenzyGeofences(dependencies: Dependencies) {
     let credentials = await client.identityCredentials({
       refresh: refreshToken,
     });
-    if (credentials && !refreshToken) {
-      const expiresAt = identityTokenExpiry(credentials.identityToken);
-      if (
-        expiresAt !== null &&
-        expiresAt < dependencies.now() + REFRESH_TOKEN_WITHIN_MS
-      ) {
-        credentials =
-          (await client.identityCredentials({ refresh: true })) ?? credentials;
-      }
+    if (
+      credentials &&
+      !refreshToken &&
+      tokenExpiresSoon(credentials.identityToken, dependencies.now())
+    ) {
+      credentials =
+        (await client.identityCredentials({ refresh: true })) ?? credentials;
     }
     const rejected = await native.setIdentity(
       credentials?.email ?? null,

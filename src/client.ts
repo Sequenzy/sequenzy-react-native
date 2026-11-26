@@ -46,7 +46,7 @@ import type {
   UserIdentityTokenProvider,
 } from "./types";
 
-export const SDK_VERSION = "0.2.2";
+export const SDK_VERSION = "0.2.3";
 export const DEFAULT_API_BASE_URL = "https://api.sequenzy.com";
 export const MAX_QUEUED_EVENTS = 100;
 /** Server limit for an external ID (the contact's `externalId`). */
@@ -60,6 +60,9 @@ export const MAX_PROPERTIES_BYTES = 8 * 1024;
 export const PROVIDER_RETRY_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const APNS_TOKEN_PATTERN = /^[0-9a-fA-F]{64,200}$/;
+// Must match IN_APP_PLACEMENT_KEY_PATTERN on the API so one bad key never
+// triggers a 400 that drops up to 9 valid sibling placements in the batch.
+const PLACEMENT_KEY_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 const PUSH_PERMISSION_STATUSES: readonly PushPermissionStatus[] = [
   "granted",
   "provisional",
@@ -378,6 +381,28 @@ export class SequenzyClient {
       dependencies.clearTimeout ??
       ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.uuid = dependencies.uuid ?? randomUuid;
+  }
+
+  /** Sets or clears the email identity token provider. */
+  setIdentityTokenProvider(
+    provider: ((email: string) => Promise<string>) | undefined
+  ): void {
+    this.identityTokenProvider = provider;
+    if (provider) {
+      this.identityBlocked = false;
+      this.providerRetryAt = 0;
+    }
+  }
+
+  /** Sets or clears the external-ID identity token provider. */
+  setUserIdentityTokenProvider(
+    provider: UserIdentityTokenProvider | undefined
+  ): void {
+    this.userIdentityTokenProvider = provider;
+    if (provider) {
+      this.identityBlocked = false;
+      this.providerRetryAt = 0;
+    }
   }
 
   private run<T>(operation: () => Promise<T>): Promise<T> {
@@ -1653,9 +1678,22 @@ export class SequenzyClient {
     placements: string[]
   ): Promise<Record<string, InAppMessage | null>> {
     return this.run(async () => {
-      const keys = [...new Set(placements.map((key) => key.trim()))]
-        .filter(Boolean)
-        .slice(0, MAX_PLACEMENTS_PER_REQUEST);
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of placements) {
+        const key = raw.trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        if (!PLACEMENT_KEY_PATTERN.test(key)) {
+          this.log(
+            "error",
+            `Ignoring invalid placement key "${key}": use 1-64 lowercase letters, numbers, dots, dashes or underscores`
+          );
+          continue;
+        }
+        keys.push(key);
+        if (keys.length >= MAX_PLACEMENTS_PER_REQUEST) break;
+      }
       if (keys.length === 0) return {};
       const result = await this.withIdentity((identity, identityToken) =>
         this.post("/api/v1/in-app/feed/placements", {
@@ -1812,7 +1850,8 @@ export class SequenzyClient {
       if (!this.identityKey()) return null;
       let token = this.state.identityToken;
       if (!token || options.refresh) {
-        token = (await this.tokenFromProvider()) ?? token;
+        const fetched = await this.tokenFromProvider();
+        if (fetched.kind === "token") token = fetched.token;
       }
       return token
         ? {
@@ -1875,8 +1914,13 @@ export class SequenzyClient {
     let usedProvider = false;
     let token = this.state.identityToken;
     if (!token) {
-      token = await this.tokenFromProvider();
+      const fetched = await this.tokenFromProvider();
       usedProvider = true;
+      if (fetched.kind === "token") {
+        token = fetched.token;
+      } else if (fetched.kind === "user_changed") {
+        return { kind: "not_identified" };
+      }
     }
     if (!token) {
       this.log(
@@ -1901,9 +1945,12 @@ export class SequenzyClient {
       if (!usedProvider) {
         usedProvider = true;
         const fresh = await this.tokenFromProvider();
-        if (fresh) {
-          token = fresh;
+        if (fresh.kind === "token") {
+          token = fresh.token;
           continue;
+        }
+        if (fresh.kind === "retry_later" || fresh.kind === "user_changed") {
+          return { kind: "not_identified" };
         }
       }
       this.identityBlocked = true;
@@ -1920,7 +1967,12 @@ export class SequenzyClient {
    * for a user identified by external ID, otherwise from
    * `identityTokenProvider` with the email.
    */
-  private async tokenFromProvider(): Promise<string | null> {
+  private async tokenFromProvider(): Promise<
+    | { kind: "token"; token: string }
+    | { kind: "retry_later" }
+    | { kind: "unavailable" }
+    | { kind: "user_changed" }
+  > {
     const key = this.identityKey();
     const { email, externalId } = this.state;
     let request: (() => Promise<string>) | null = null;
@@ -1931,8 +1983,8 @@ export class SequenzyClient {
       const provider = this.identityTokenProvider;
       if (provider) request = () => provider(email);
     }
-    if (!request) return null;
-    if (this.now() < this.providerRetryAt) return null;
+    if (!request) return { kind: "unavailable" };
+    if (this.now() < this.providerRetryAt) return { kind: "retry_later" };
     try {
       // Calls are serialized, so a provider that never settles (or awaits a
       // Sequenzy call) would stall every later call without the timeout.
@@ -1941,17 +1993,20 @@ export class SequenzyClient {
         REQUEST_TIMEOUT_MS,
         "The identity token provider"
       );
-      if (!token || this.identityKey() !== key) return null;
+      if (this.identityKey() !== key) return { kind: "user_changed" };
+      if (!token) return { kind: "unavailable" };
       this.state.identityToken = token;
+      this.identityBlocked = false;
+      this.providerRetryAt = 0;
       await this.save("identityToken", token);
-      return token;
+      return { kind: "token", token };
     } catch (error) {
       this.providerRetryAt = this.now() + PROVIDER_RETRY_MS;
       this.log(
         "error",
         `The identity token provider failed: ${String(error)}; retrying in a minute`
       );
-      return null;
+      return { kind: "retry_later" };
     }
   }
 

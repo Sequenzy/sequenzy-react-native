@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { SequenzyClient, type FetchLike } from "../src/client";
@@ -16,7 +16,9 @@ import {
 import { createMemoryStorage } from "../src/storage";
 import type { SequenzyConfig } from "../src/types";
 
-const fixtures = join(import.meta.dir, "../../contract/fixtures");
+const fixtures = existsSync(join(import.meta.dir, "../../contract/fixtures"))
+  ? join(import.meta.dir, "../../contract/fixtures")
+  : join(import.meta.dir, "../contract/fixtures");
 const read = (name: string) =>
   JSON.parse(readFileSync(join(fixtures, name), "utf8"));
 const contract = read("requests.json") as {

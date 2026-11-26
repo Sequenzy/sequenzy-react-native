@@ -30,6 +30,7 @@ import type {
   LiveUpdateDecision,
   PushPermissionStatus,
   SequenzyConfig,
+  UserIdentityTokenProvider,
 } from "./types";
 
 /** `email`: the contact identified, normalized; absent on reset. */
@@ -37,7 +38,8 @@ type Listener = (event: "identified" | "reset", email?: string) => void;
 
 let client: SequenzyClient | null = null;
 const listeners = new Set<Listener>();
-let openUrl: (url: string) => Promise<unknown> | unknown = () => undefined;
+const openAppUrl = (url: string) => Linking.openURL(url).catch(() => undefined);
+let openUrl: (url: string) => Promise<unknown> | unknown = openAppUrl;
 const openAppSettings = () => Linking.openSettings().catch(() => undefined);
 let openSettings: () => Promise<unknown> | unknown = openAppSettings;
 
@@ -77,6 +79,7 @@ export const Sequenzy = {
   unconfigure(): void {
     client = null;
     listeners.clear();
+    openUrl = openAppUrl;
     openSettings = openAppSettings;
   },
 
@@ -84,9 +87,32 @@ export const Sequenzy = {
     return client;
   },
 
-  /** How the SDK opens URLs; the React layer sets this to `Linking.openURL`. */
-  setUrlOpener(opener: (url: string) => Promise<unknown> | unknown): void {
+  /**
+   * How the SDK opens URLs; defaults to `Linking.openURL`. Returns a function
+   * that restores the previous opener if this one is still active.
+   */
+  setUrlOpener(
+    opener: (url: string) => Promise<unknown> | unknown
+  ): () => void {
+    const previous = openUrl;
     openUrl = opener;
+    return () => {
+      if (openUrl === opener) openUrl = previous;
+    };
+  },
+
+  /** Sets or clears the email identity token provider after configure. */
+  setIdentityTokenProvider(
+    provider: ((email: string) => Promise<string>) | undefined
+  ): void {
+    requireClient().setIdentityTokenProvider(provider);
+  },
+
+  /** Sets or clears the external-ID identity token provider after configure. */
+  setUserIdentityTokenProvider(
+    provider: UserIdentityTokenProvider | undefined
+  ): void {
+    requireClient().setUserIdentityTokenProvider(provider);
   },
 
   /**

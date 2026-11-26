@@ -111,7 +111,7 @@ export function SequenzyInAppHost({
   );
 
   useEffect(() => {
-    Sequenzy.setUrlOpener((url) => {
+    const restoreUrlOpener = Sequenzy.setUrlOpener((url) => {
       if (callbacks.current.onOpenUrl?.(url, null) === true) return;
       return Linking.openURL(url).catch(() => undefined);
     });
@@ -148,6 +148,7 @@ export function SequenzyInAppHost({
       }
     });
     return () => {
+      restoreUrlOpener();
       stopPolling();
       appState.remove();
       removeListener();
@@ -221,6 +222,9 @@ export function SequenzyInAppHost({
             } else if (outcome.kind === "opened") {
               void Sequenzy.report("clicked", message, outcome.buttonId);
               openUrl(outcome.url, message);
+            } else if (outcome.kind === "failed") {
+              // Keep failed loads eligible for the next feed refresh.
+              shown.current.delete(message.id);
             }
             close();
           })

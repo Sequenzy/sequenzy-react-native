@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createElement, type ReactNode } from "react";
 
@@ -98,11 +98,12 @@ const { createPlacementStore } = await import("../src/react/placementStore");
 const { resolveFontFamily } = await import("../src/react/styles");
 const platform = (await import("react-native")).Platform as { OS: string };
 
+const fixturesDir = existsSync(join(import.meta.dir, "../../contract/fixtures"))
+  ? join(import.meta.dir, "../../contract/fixtures")
+  : join(import.meta.dir, "../contract/fixtures");
+
 const feed = JSON.parse(
-  readFileSync(
-    join(import.meta.dir, "../../contract/fixtures/feed-response.json"),
-    "utf8"
-  )
+  readFileSync(join(fixturesDir, "feed-response.json"), "utf8")
 );
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -116,10 +117,7 @@ interface Call {
 let calls: Call[] = [];
 let feedMessages: unknown[] = [];
 const placementFixture = JSON.parse(
-  readFileSync(
-    join(import.meta.dir, "../../contract/fixtures/placements-response.json"),
-    "utf8"
-  )
+  readFileSync(join(fixturesDir, "placements-response.json"), "utf8")
 );
 // What each placement key shows; keys not listed are empty.
 let placementItems: Record<string, unknown> = {};
@@ -383,6 +381,7 @@ describe("cards", () => {
       await button!.props.onPress();
     });
     expect(reports("clicked")).toEqual(["iam_card"]);
+    expect(opened).toEqual(["https://example.com/summary"]);
   });
 });
 
@@ -561,13 +560,7 @@ describe("Sequenzy push helpers", () => {
       opener.push(url);
     });
     const data = JSON.parse(
-      readFileSync(
-        join(
-          import.meta.dir,
-          "../../contract/fixtures/push-payload-fcm-data.json"
-        ),
-        "utf8"
-      )
+      readFileSync(join(fixturesDir, "push-payload-fcm-data.json"), "utf8")
     );
     expect(await Sequenzy.handleNotificationResponse(data)).toBe(true);
     expect(opener).toEqual(["myapp://orders/123"]);
@@ -580,6 +573,41 @@ describe("Sequenzy push helpers", () => {
     expect(await Sequenzy.handleNotificationResponse({ title: "Other" })).toBe(
       false
     );
+  });
+
+  it("opens notification URLs with Linking.openURL even without SequenzyInAppHost", async () => {
+    const data = JSON.parse(
+      readFileSync(join(fixturesDir, "push-payload-fcm-data.json"), "utf8")
+    );
+    expect(await Sequenzy.handleNotificationResponse(data)).toBe(true);
+    expect(opened).toEqual(["myapp://orders/123"]);
+  });
+
+  it("restores the previous URL opener when SequenzyInAppHost unmounts", async () => {
+    const hostHandled: string[] = [];
+    const data = JSON.parse(
+      readFileSync(join(fixturesDir, "push-payload-fcm-data.json"), "utf8")
+    );
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => {
+      renderer = create(
+        <SequenzyInAppHost
+          onOpenUrl={(url) => {
+            hostHandled.push(url);
+            return true;
+          }}
+        />
+      );
+    });
+    await settle();
+    expect(await Sequenzy.handleNotificationResponse(data)).toBe(true);
+    expect(hostHandled).toEqual(["myapp://orders/123"]);
+    expect(opened).toEqual([]);
+
+    await act(async () => renderer.unmount());
+    expect(await Sequenzy.handleNotificationResponse(data)).toBe(true);
+    expect(hostHandled).toEqual(["myapp://orders/123"]);
+    expect(opened).toEqual(["myapp://orders/123"]);
   });
 });
 
@@ -723,10 +751,7 @@ describe("message layouts", () => {
 
 describe("custom HTML messages", () => {
   const htmlFeed = JSON.parse(
-    readFileSync(
-      join(import.meta.dir, "../../contract/fixtures/feed-response-html.json"),
-      "utf8"
-    )
+    readFileSync(join(fixturesDir, "feed-response-html.json"), "utf8")
   );
   const FakeWebView = host("WebView");
   const webViewOf = (renderer: ReturnType<typeof create>) =>
@@ -930,7 +955,8 @@ describe("custom HTML messages", () => {
     expect(reports("dismissed")).toEqual(["iam_html"]);
   });
 
-  it("drops a document that never loads without reporting it", async () => {
+  it("drops a document that never loads without reporting it and retries on the next fetch", async () => {
+    feedMessages = [...htmlFeed.messages, feed.messages[0]];
     let renderer!: ReturnType<typeof create>;
     await act(async () => {
       renderer = create(<SequenzyInAppHost webView={FakeWebView} />);
@@ -940,6 +966,45 @@ describe("custom HTML messages", () => {
     await settle();
     expect(reports("displayed")).toEqual(["iam_modal"]);
     expect(reports("dismissed")).toEqual([]);
+
+    // Dismiss the native modal, then trigger a fresh fetch (identify): the
+    // previously failed HTML message must be offered again rather than staying
+    // suppressed for the rest of the session.
+    await act(async () => {
+      renderer.root
+        .findAllByProps({ testID: "sequenzy-close" })[0]!
+        .props.onPress();
+    });
+    await settle();
+    feedMessages = [...htmlFeed.messages];
+    await act(async () => {
+      await Sequenzy.identify("jane@example.com", "seq_wid_test");
+    });
+    await settle();
+    expect(renderer.root.findAllByType("WebView" as never)).toHaveLength(1);
+    await act(async () => webViewOf(renderer).props.onLoadEnd());
+    await settle();
+    expect(reports("displayed")).toEqual(["iam_modal", "iam_html"]);
+  });
+
+  it("exposes setIdentityTokenProvider and setUserIdentityTokenProvider on the Sequenzy facade", async () => {
+    Sequenzy.setIdentityTokenProvider(async () => "seq_wid_facade");
+    await Sequenzy.identify("facade@example.com");
+    await Sequenzy.track("facade_event");
+    expect(
+      calls.filter((call) => call.path === "/api/v1/app-events").at(-1)?.body
+        .identityToken
+    ).toBe("seq_wid_facade");
+
+    Sequenzy.setUserIdentityTokenProvider(
+      async ({ externalId }) => `seq_wid_${externalId}`
+    );
+    await Sequenzy.identifyUser("user_99");
+    await Sequenzy.track("facade_user_event");
+    expect(
+      calls.filter((call) => call.path === "/api/v1/app-events").at(-1)?.body
+        .identityToken
+    ).toBe("seq_wid_user_99");
   });
 });
 

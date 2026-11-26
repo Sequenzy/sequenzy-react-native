@@ -23,11 +23,12 @@ type Call = [string, ...unknown[]];
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_792_000_000_000;
 
-function token(expiresAt: number): string {
+function token(expiresAt: number, issuedAt?: number): string {
   const claims = btoa(
     JSON.stringify({
       companyId: "company_1",
       email: "jane@example.com",
+      ...(issuedAt !== undefined ? { issuedAt } : {}),
       expiresAt,
     })
   )
@@ -182,6 +183,24 @@ describe("SequenzyGeofences", () => {
     await t.settle();
     expect(t.providerCalls()).toBe(2);
     expect(t.last("setIdentity")?.[1]).not.toBe(fresh);
+  });
+
+  it("keeps a fresh 24-hour token instead of refreshing on every foreground", async () => {
+    const fresh24h = token(NOW + DAY, NOW);
+    await t.client.identify("jane@example.com", fresh24h);
+    await t.geofences.start();
+    expect(t.providerCalls()).toBe(0);
+    expect(t.last("setIdentity")).toEqual(["jane@example.com", fresh24h]);
+
+    // Once inside the final quarter (< 6h left of 24h TTL), it refreshes.
+    const almostExpired24h = token(
+      NOW + 5 * 60 * 60 * 1000,
+      NOW - 19 * 60 * 60 * 1000
+    );
+    await t.client.identify("jane@example.com", almostExpired24h);
+    t.listeners.foreground.forEach((listener) => listener());
+    await t.settle();
+    expect(t.providerCalls()).toBe(1);
   });
 
   it("asks for a fresh token when the native side holds the stored one as rejected", async () => {
